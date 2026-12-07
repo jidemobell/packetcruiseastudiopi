@@ -1,0 +1,33 @@
+[Unit]
+Description=Packet Cruise Rootless Lab Runner
+After=user@1002.service
+Requires=user@1002.service
+
+[Service]
+Type=simple
+User=packetcruise-lab
+Group=packetcruise-lab
+WorkingDirectory=/opt/packetcruise-api
+Environment=HOME=/home/packetcruise-lab
+Environment=XDG_RUNTIME_DIR=/run/user/1002
+Environment=DOCKER_HOST=unix:///run/user/1002/docker.sock
+Environment=DOCKER_BIN=/home/packetcruise-lab/bin/docker
+Environment=LAB_RUNNER_HOST=127.0.0.1
+Environment=LAB_RUNNER_PORT=8788
+EnvironmentFile=/etc/packetcruise-lab-runner.env
+ExecStartPre=/home/packetcruise-lab/bin/docker info
+ExecStart=/usr/bin/node /opt/packetcruise-api/src/lab-runner.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

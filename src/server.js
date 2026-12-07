@@ -3,6 +3,8 @@ import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { createLabRunnerClient } from "./lab-client.js";
+import { LabLifecycle } from "./lab-lifecycle.js";
 import { InMemoryRateLimiter } from "./rate-limiter.js";
 import {
   QueueFullError,
@@ -53,9 +55,17 @@ class RequestInputError extends Error {
   }
 }
 
+class LabUnavailableError extends Error {
+  constructor(cause) {
+    super("The lab runner is unavailable", { cause });
+    this.name = "LabUnavailableError";
+  }
+}
+
 export function createApiServer({
   allowedOrigins = DEFAULT_ALLOWED_ORIGINS,
   queue = new SessionQueue(),
+  labLifecycle = null,
   turnstileVerifier = createTurnstileVerifier({
     secret: process.env.TURNSTILE_SECRET_KEY,
     allowedHostnames: parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES),
@@ -76,6 +86,7 @@ export function createApiServer({
     void handleRequest(req, res, {
       originAllowlist,
       queue,
+      labLifecycle,
       turnstileVerifier,
       requestRateLimiter,
       joinRateLimiter,
@@ -87,6 +98,10 @@ export function createApiServer({
       }
       if (error instanceof TurnstileUnavailableError) {
         sendJson(res, 503, { error: "turnstile_unavailable" });
+        return;
+      }
+      if (error instanceof LabUnavailableError) {
+        sendJson(res, 503, { error: "lab_unavailable" });
         return;
       }
 
@@ -105,6 +120,7 @@ export function createApiServer({
 async function handleRequest(req, res, {
   originAllowlist,
   queue,
+  labLifecycle,
   turnstileVerifier,
   requestRateLimiter,
   joinRateLimiter,
@@ -181,6 +197,17 @@ async function handleRequest(req, res, {
 
     try {
       const ticket = queue.join();
+      try {
+        await reconcileLab(labLifecycle);
+      } catch (error) {
+        try {
+          queue.cancel(ticket.ticketId, ticket.token);
+          await reconcileLab(labLifecycle);
+        } catch (cleanupError) {
+          console.error("[packetcruise-api] failed to roll back lab reservation", cleanupError);
+        }
+        throw error;
+      }
       sendJson(res, ticket.state === "reserved" ? 201 : 202, ticket);
     } catch (error) {
       if (error instanceof QueueFullError) {
@@ -210,7 +237,9 @@ async function handleRequest(req, res, {
 
     try {
       if (req.method === "GET" && !heartbeatPath) {
-        sendJson(res, 200, queue.getStatus(ticketId, token));
+        const status = queue.getStatus(ticketId, token);
+        await reconcileLab(labLifecycle);
+        sendJson(res, 200, status);
         return;
       }
       if (req.method === "POST" && heartbeatPath) {
@@ -219,15 +248,20 @@ async function handleRequest(req, res, {
           sendJson(res, 400, { error: "request_body_not_supported" });
           return;
         }
-        sendJson(res, 200, queue.heartbeat(ticketId, token));
+        const status = queue.heartbeat(ticketId, token);
+        await reconcileLab(labLifecycle);
+        sendJson(res, 200, status);
         return;
       }
       if (req.method === "DELETE" && !heartbeatPath) {
-        sendJson(res, 200, queue.cancel(ticketId, token));
+        const result = queue.cancel(ticketId, token);
+        await reconcileLab(labLifecycle);
+        sendJson(res, 200, result);
         return;
       }
     } catch (error) {
       if (error instanceof QueueTicketNotFoundError) {
+        await reconcileLab(labLifecycle);
         sendJson(res, 404, { error: "ticket_not_found" });
         return;
       }
@@ -236,6 +270,15 @@ async function handleRequest(req, res, {
   }
 
   sendJson(res, 404, { error: "not_found" });
+}
+
+async function reconcileLab(labLifecycle) {
+  if (!labLifecycle) return;
+  try {
+    await labLifecycle.reconcile();
+  } catch (error) {
+    throw new LabUnavailableError(error);
+  }
 }
 
 function getClientIp(req, trustCloudflareProxy) {
@@ -328,22 +371,54 @@ function getPort(value) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const host = process.env.HOST || "127.0.0.1";
-  const port = getPort(process.env.PORT);
+  const runnerEnabled = process.env.LAB_RUNNER_ENABLED === "true";
   const queue = new SessionQueue();
-  const server = createApiServer({
-    allowedOrigins: parseAllowedOrigins(process.env.ALLOWED_ORIGINS),
-    trustCloudflareProxy: process.env.TRUST_CLOUDFLARE_PROXY === "true",
-    queue,
-  });
+  const labRunner = runnerEnabled ? createLabRunnerClient() : null;
+  const labLifecycle = labRunner
+    ? new LabLifecycle({ queue, provisioner: labRunner })
+    : null;
 
-  const expiryTimer = setInterval(() => {
-    queue.expire();
-  }, 30_000);
-  expiryTimer.unref();
-  server.on("close", () => clearInterval(expiryTimer));
+  async function start() {
+    if (labRunner) await labRunner.cleanupStale();
+    const host = process.env.HOST || "127.0.0.1";
+    const port = getPort(process.env.PORT);
+    const server = createApiServer({
+      allowedOrigins: parseAllowedOrigins(process.env.ALLOWED_ORIGINS),
+      trustCloudflareProxy: process.env.TRUST_CLOUDFLARE_PROXY === "true",
+      queue,
+      labLifecycle,
+    });
 
-  server.listen(port, host, () => {
-    console.log(`Packet Cruise API listening on http://${host}:${port}`);
+    const expiryTimer = setInterval(() => {
+      queue.expire();
+      void labLifecycle?.reconcile().catch((error) => {
+        console.error("[packetcruise-api] lab lifecycle reconciliation failed", error);
+      });
+    }, 30_000);
+    expiryTimer.unref();
+    server.on("close", () => clearInterval(expiryTimer));
+
+    server.listen(port, host, () => {
+      console.log(`Packet Cruise API listening on http://${host}:${port}`);
+    });
+
+    let stopping = false;
+    const stop = (signal) => {
+      if (stopping) return;
+      stopping = true;
+      server.close();
+      server.closeAllConnections?.();
+      void labLifecycle?.shutdown().catch((error) => {
+        console.error(`[packetcruise-api] lab cleanup failed during ${signal}`, error);
+        process.exitCode = 1;
+      });
+    };
+    process.once("SIGINT", () => stop("SIGINT"));
+    process.once("SIGTERM", () => stop("SIGTERM"));
+  }
+
+  void start().catch((error) => {
+    console.error("[packetcruise-api] startup failed", error);
+    process.exitCode = 1;
   });
 }

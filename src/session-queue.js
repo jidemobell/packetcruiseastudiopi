@@ -50,6 +50,10 @@ export class SessionQueue {
     this.now = now;
   }
 
+  get activeTicketId() {
+    return this.#active?.id ?? null;
+  }
+
   join() {
     this.expire();
     if (this.#active && this.#waiting.length >= this.maxWaiting) {

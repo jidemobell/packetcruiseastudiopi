@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { createApiServer } from "../src/server.js";
 import { InMemoryRateLimiter } from "../src/rate-limiter.js";
+import { LabLifecycle } from "../src/lab-lifecycle.js";
 import { SessionQueue } from "../src/session-queue.js";
 import { createTurnstileVerifier } from "../src/turnstile.js";
 
@@ -119,6 +120,93 @@ test("queue tickets use bearer tokens and expose only queue metadata", async () 
     assert.equal(status.status, 200);
     assert.equal(JSON.parse(status.body).token, undefined);
   });
+});
+
+test("active queue tickets provision and tear down their fixed lab", async () => {
+  const queue = new SessionQueue();
+  const lifecycleEvents = [];
+  const labLifecycle = new LabLifecycle({
+    queue,
+    provisioner: {
+      async create(ticketId) { lifecycleEvents.push(["create", ticketId]); },
+      async destroy(ticketId) { lifecycleEvents.push(["destroy", ticketId]); },
+    },
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await joinRequest(`${baseUrl}/api/queue`);
+    const ticket = JSON.parse(created.body);
+    const cancelled = await request(`${baseUrl}/api/queue/${ticket.ticketId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${ticket.token}` },
+    });
+
+    assert.equal(created.status, 201);
+    assert.equal(cancelled.status, 200);
+    assert.deepEqual(lifecycleEvents, [
+      ["create", ticket.ticketId],
+      ["destroy", ticket.ticketId],
+    ]);
+  }, { queue, labLifecycle });
+});
+
+test("queue reservation fails closed and rolls back when lab provisioning fails", async () => {
+  const queue = new SessionQueue();
+  const labLifecycle = new LabLifecycle({
+    queue,
+    provisioner: {
+      async create() { throw new Error("runner unavailable"); },
+      async destroy() {},
+    },
+  });
+
+  await withServer(async (baseUrl) => {
+    const response = await joinRequest(`${baseUrl}/api/queue`);
+
+    assert.equal(response.status, 503);
+    assert.deepEqual(JSON.parse(response.body), { error: "lab_unavailable" });
+    assert.equal(queue.activeTicketId, null);
+  }, { queue, labLifecycle });
+});
+
+test("active expiry tears down the old lab and provisions the promoted ticket", async () => {
+  let now = 0;
+  const queue = new SessionQueue({
+    idleTimeoutMs: 100,
+    maxSessionMs: 1000,
+    now: () => now,
+  });
+  const lifecycleEvents = [];
+  const labLifecycle = new LabLifecycle({
+    queue,
+    provisioner: {
+      async create(ticketId) { lifecycleEvents.push(["create", ticketId]); },
+      async destroy(ticketId) { lifecycleEvents.push(["destroy", ticketId]); },
+    },
+  });
+
+  await withServer(async (baseUrl) => {
+    const activeResponse = await joinRequest(`${baseUrl}/api/queue`);
+    const active = JSON.parse(activeResponse.body);
+    const waitingResponse = await joinRequest(`${baseUrl}/api/queue`);
+    const waiting = JSON.parse(waitingResponse.body);
+    now = 100;
+
+    const expiredStatus = await request(`${baseUrl}/api/queue/${active.ticketId}`, {
+      headers: { authorization: `Bearer ${active.token}` },
+    });
+    const promotedStatus = await request(`${baseUrl}/api/queue/${waiting.ticketId}`, {
+      headers: { authorization: `Bearer ${waiting.token}` },
+    });
+
+    assert.equal(expiredStatus.status, 404);
+    assert.equal(JSON.parse(promotedStatus.body).state, "reserved");
+    assert.deepEqual(lifecycleEvents, [
+      ["create", active.ticketId],
+      ["destroy", active.ticketId],
+      ["create", waiting.ticketId],
+    ]);
+  }, { queue, labLifecycle });
 });
 
 test("queue returns 429 when the waiting capacity is reached", async () => {
