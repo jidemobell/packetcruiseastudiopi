@@ -27,6 +27,7 @@ export class SessionQueue {
     maxWaiting = 3,
     maxSessionMs = 30 * 60 * 1000,
     idleTimeoutMs = 10 * 60 * 1000,
+    waitingIdleTimeoutMs = 10 * 60 * 1000,
     now = Date.now,
   } = {}) {
     if (!Number.isInteger(maxWaiting) || maxWaiting < 0) {
@@ -38,10 +39,14 @@ export class SessionQueue {
     if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
       throw new Error("idleTimeoutMs must be greater than zero");
     }
+    if (!Number.isFinite(waitingIdleTimeoutMs) || waitingIdleTimeoutMs <= 0) {
+      throw new Error("waitingIdleTimeoutMs must be greater than zero");
+    }
 
     this.maxWaiting = maxWaiting;
     this.maxSessionMs = maxSessionMs;
     this.idleTimeoutMs = idleTimeoutMs;
+    this.waitingIdleTimeoutMs = waitingIdleTimeoutMs;
     this.now = now;
   }
 
@@ -52,17 +57,18 @@ export class SessionQueue {
     }
 
     const token = randomBytes(32).toString("base64url");
+    const now = this.now();
     const ticket = {
       id: randomUUID(),
       tokenHash: hashToken(token),
       state: this.#active ? "waiting" : "reserved",
-      joinedAt: this.now(),
+      joinedAt: now,
       startedAt: null,
-      lastActivityAt: null,
+      lastActivityAt: now,
     };
 
     if (ticket.state === "reserved") {
-      this.#activate(ticket, this.now());
+      this.#activate(ticket, now);
     } else {
       this.#waiting.push(ticket);
     }
@@ -80,7 +86,7 @@ export class SessionQueue {
   heartbeat(id, token) {
     this.expire();
     const ticket = this.#getAuthorizedTicket(id, token);
-    if (ticket.state === "reserved") ticket.lastActivityAt = this.now();
+    ticket.lastActivityAt = this.now();
     return this.#format(ticket);
   }
 
@@ -101,18 +107,28 @@ export class SessionQueue {
   }
 
   expire() {
-    const ticket = this.#active;
-    if (!ticket) return false;
-
     const now = this.now();
-    const hitSessionLimit = now - ticket.startedAt >= this.maxSessionMs;
-    const hitIdleLimit = now - ticket.lastActivityAt >= this.idleTimeoutMs;
-    if (!hitSessionLimit && !hitIdleLimit) return false;
+    let expired = false;
+    const active = this.#active;
+    if (active) {
+      const hitSessionLimit = now - active.startedAt >= this.maxSessionMs;
+      const hitIdleLimit = now - active.lastActivityAt >= this.idleTimeoutMs;
+      if (hitSessionLimit || hitIdleLimit) {
+        this.#active = null;
+        this.#tickets.delete(active.id);
+        expired = true;
+      }
+    }
 
-    this.#active = null;
-    this.#tickets.delete(ticket.id);
-    this.#promoteNext(now);
-    return true;
+    this.#waiting = this.#waiting.filter((ticket) => {
+      if (now - ticket.lastActivityAt < this.waitingIdleTimeoutMs) return true;
+      this.#tickets.delete(ticket.id);
+      expired = true;
+      return false;
+    });
+
+    if (!this.#active) this.#promoteNext(now);
+    return expired;
   }
 
   #getAuthorizedTicket(id, token) {
@@ -153,7 +169,7 @@ export class SessionQueue {
         ? null
         : new Date(ticket.startedAt).toISOString(),
       expiresAt: ticket.startedAt === null
-        ? null
+        ? new Date(ticket.lastActivityAt + this.waitingIdleTimeoutMs).toISOString()
         : new Date(ticket.startedAt + this.maxSessionMs).toISOString(),
     };
   }

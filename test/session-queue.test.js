@@ -73,6 +73,51 @@ test("active guests expire after idle timeout and the next guest is promoted", (
   assert.equal(queue.getStatus(waiting.ticketId, waiting.token).state, "reserved");
 });
 
+test("inactive waiting tickets expire without changing the order of other guests", () => {
+  let now = 0;
+  const queue = new SessionQueue({
+    waitingIdleTimeoutMs: 100,
+    now: () => now,
+  });
+  const active = queue.join();
+  const expired = queue.join();
+  const next = queue.join();
+
+  now = 90;
+  queue.heartbeat(next.ticketId, next.token);
+  now = 100;
+  assert.equal(queue.expire(), true);
+  assert.throws(
+    () => queue.getStatus(expired.ticketId, expired.token),
+    QueueTicketNotFoundError,
+  );
+  assert.equal(queue.getStatus(active.ticketId, active.token).state, "reserved");
+  assert.equal(queue.getStatus(next.ticketId, next.token).position, 1);
+});
+
+test("waiting heartbeats extend inactivity expiry", () => {
+  let now = 0;
+  const queue = new SessionQueue({
+    waitingIdleTimeoutMs: 100,
+    now: () => now,
+  });
+  const active = queue.join();
+  const waiting = queue.join();
+
+  now = 90;
+  queue.heartbeat(waiting.ticketId, waiting.token);
+  now = 100;
+  assert.equal(queue.expire(), false);
+  assert.equal(queue.getStatus(waiting.ticketId, waiting.token).state, "waiting");
+  now = 190;
+  assert.equal(queue.expire(), true);
+  assert.throws(
+    () => queue.getStatus(waiting.ticketId, waiting.token),
+    QueueTicketNotFoundError,
+  );
+  assert.equal(queue.getStatus(active.ticketId, active.token).state, "reserved");
+});
+
 test("heartbeats extend idle time but not the hard session limit", () => {
   let now = 0;
   const queue = new SessionQueue({
