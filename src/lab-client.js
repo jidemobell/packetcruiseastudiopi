@@ -18,7 +18,7 @@ export function createLabRunnerClient({
     throw new Error("LAB_RUNNER_TOKEN must contain at least 32 bytes");
   }
 
-  async function request(path, { method, body } = {}) {
+  async function request(path, { method, body, readJson = false } = {}) {
     const response = await fetchImpl(new URL(path, url), {
       method,
       headers: {
@@ -31,13 +31,21 @@ export function createLabRunnerClient({
     if (!response.ok) {
       throw new Error(`Lab runner request failed with status ${response.status}`);
     }
+    return readJson ? response.json() : undefined;
   }
 
   return {
-    create(ticketId) {
+    create(ticketId, topology) {
       return request("/internal/labs", {
         method: "POST",
-        body: { ticketId },
+        body: { ticketId, topology },
+      });
+    },
+    console(ticketId, deviceId, command) {
+      return request(`/internal/labs/${encodeURIComponent(ticketId)}/console`, {
+        method: "POST",
+        body: { deviceId, command },
+        readJson: true,
       });
     },
     destroy(ticketId) {

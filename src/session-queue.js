@@ -54,7 +54,11 @@ export class SessionQueue {
     return this.#active?.id ?? null;
   }
 
-  join() {
+  get activeTopology() {
+    return this.#active?.topology ?? null;
+  }
+
+  join({ topology = null } = {}) {
     this.expire();
     if (this.#active && this.#waiting.length >= this.maxWaiting) {
       throw new QueueFullError();
@@ -69,6 +73,7 @@ export class SessionQueue {
       joinedAt: now,
       startedAt: null,
       lastActivityAt: now,
+      topology,
     };
 
     if (ticket.state === "reserved") {
@@ -85,6 +90,11 @@ export class SessionQueue {
     this.expire();
     const ticket = this.#getAuthorizedTicket(id, token);
     return this.#format(ticket);
+  }
+
+  getTopology(id, token) {
+    this.expire();
+    return this.#getAuthorizedTicket(id, token).topology;
   }
 
   heartbeat(id, token) {

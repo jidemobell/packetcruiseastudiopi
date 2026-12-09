@@ -6,22 +6,35 @@ repository; this repository is for the VPS-backed API only.
 
 ## Current scope
 
-The API currently provides a health endpoint and an in-memory guest FIFO queue.
-It reserves one slot, allows up to three waiting tickets, and applies a
-30-minute hard limit plus a 10-minute active-idle timeout. Waiting tickets
-expire after 10 minutes without an authenticated heartbeat. Queue tickets are
-protected by random bearer tokens; only token hashes are retained. The queue
-does not store topology data. Queue creation requires a successful Cloudflare
-Turnstile verification and is rate-limited per client IP.
+The API provides a health endpoint and an in-memory guest FIFO queue. It
+reserves one slot, allows up to three waiting tickets, and applies a 30-minute
+hard limit plus a 10-minute active-idle timeout. Waiting tickets expire after
+10 minutes without an authenticated heartbeat. Queue tickets are protected by
+random bearer tokens; only token hashes are retained. Queue creation requires
+a successful Cloudflare Turnstile verification and is rate-limited per client
+IP.
 
-The optional rootless lab runner creates two fixed BusyBox hosts on a private
-Docker bridge. The bridge provides the switching fabric; the runner publishes
-no ports, permits no public egress from the lab network, accepts no user-supplied
-images or commands, and applies fixed CPU, memory, process, and filesystem
-limits. It does not provide guests with terminal access. The API remains
-reservation-only unless `LAB_RUNNER_ENABLED=true` is explicitly configured.
-Do not expose this service publicly; lab access, end-to-end testing, and
-production cleanup guarantees are not yet complete.
+An active ticket deploys its validated canvas snapshot: headless Debian hosts,
+Open vSwitch switches, and FRRouting routers, with one private internal Docker
+network per cable. The canvas address plan is applied inside the lab, so hosts
+get their predicted address and default gateway and routers get their interface
+addresses plus OSPF in area 0. Live topologies are limited to 6 hosts, 4
+switches, 3 routers, 7 cables, and 8 devices; every device must be connected,
+the graph must be loop-free, and switch-to-switch cable VLANs must match.
+Addresses must sit in the private 10/8 plan with a usable host octet, a switch
+port may never hold an address, and a host or router without any address is
+refused rather than deployed inert.
+
+L3 switches, SR Linux, user images, arbitrary commands, and published ports are
+not supported. Every device receives `NET_ADMIN` and `NET_RAW` because each one
+configures interfaces inside its own network namespace; all other capabilities
+stay dropped, the root filesystem is read-only, and no container uses host
+networking or the Docker socket. Lab containers run as container root because
+Docker grants effective capabilities only to the initial user; under rootless
+Docker that maps to an unprivileged host UID, so nothing runs as host root. Resource and filesystem
+limits are fixed. OVS requires the host kernel's OVS datapath to be available to
+the rootless runner; provisioning fails closed if any device does not become
+ready. The lab API does not expose a general terminal.
 
 ## Run locally
 
@@ -47,14 +60,27 @@ The response is a minimal status object:
 
 ## Queue API
 
-- `POST /api/queue`: submit JSON `{ "turnstileToken": "..." }` to create a
-  guest ticket. Returns `201` for a reserved slot, `202` for a waiting ticket,
-  `403` for an invalid challenge, `429` when rate-limited or the queue is full,
-  or `503` if Turnstile is unavailable or not configured.
+- `POST /api/queue`: submit JSON
+  `{ "turnstileToken": "...", "topology": ... }` to create a guest ticket and
+  deploy its bounded topology. Returns `201` for a provisioned lab, `202` for
+  a waiting ticket, `403` for an invalid challenge, `429` when rate-limited or
+  the queue is full, or `503` if verification or lab provisioning is
+  unavailable.
 - `GET /api/queue/:ticketId`: read status with
   `Authorization: Bearer <ticket-token>`.
 - `POST /api/queue/:ticketId/heartbeat`: refresh active or waiting inactivity
   time with the same bearer token.
+- `POST /api/queue/:ticketId/console`: submit
+  `{ "deviceId": "d3", "command": "mac-table" }` to the active lab. Commands are
+  a fixed read-only allow-list bound to the device type:
+
+  | device | commands |
+  | --- | --- |
+  | switch | `show`, `ports`, `mac-table`, `flows` (OVS) |
+  | router | `ip-route`, `ip-interface`, `ospf-neighbors`, `running-config` (FRR `vtysh`) |
+
+  Hosts have no console. A command aimed at the wrong device type is rejected
+  with `400`, and the device must belong to that ticket's topology.
 - `DELETE /api/queue/:ticketId`: cancel a waiting ticket or release a reserved
   slot with the same bearer token.
 
@@ -79,10 +105,10 @@ minutes per client IP.
 - `TRUST_CLOUDFLARE_PROXY`: set to `true` only when requests can reach the API
   exclusively through the trusted Cloudflare Tunnel. In that mode, rate limits
   use Cloudflare's `CF-Connecting-IP`; otherwise the socket peer IP is used.
-- `LAB_RUNNER_ENABLED`: set to `true` only after the separate rootless runner is
-  installed and tested. When enabled, API startup first removes stale managed
-  labs; active queue reservations provision the fixed profile and cancellation,
-  expiry, and shutdown tear it down.
+- `LAB_RUNNER_ENABLED`: set to `true` only after the separate rootless runner,
+  all three images, and the host-kernel OVS datapath have been verified. When enabled, API
+  startup first removes stale managed labs; active tickets deploy their
+  validated topology and cancellation, expiry, and shutdown tear it down.
 - `LAB_RUNNER_URL`: loopback runner URL; defaults to `http://127.0.0.1:8788`.
 - `LAB_RUNNER_TOKEN`: shared runner credential (minimum 32 bytes). Keep it in
   root-owned environment files only; never commit or log it.
@@ -99,9 +125,18 @@ Never put the Turnstile secret in the Studio frontend or Git repository.
 
 The runner is a separate process under `packetcruise-lab`; the API process never
 receives access to the Docker socket. It binds only to `127.0.0.1:8788` and
-authenticates every request with `LAB_RUNNER_TOKEN`. The first profile consists of two headless hosts on an internal Docker bridge, which is
-the switching fabric. No ports are published; containers exit after 30 minutes
-even if the API is unavailable. The runner uses a pinned amd64 BusyBox image.
+authenticates every request with `LAB_RUNNER_TOKEN`. It uses three images, all
+built from Dockerfiles in this repository and never user-supplied:
+
+| image | device |
+| --- | --- |
+| `packetcruise-host:1` | headless host (`iproute2`, `iputils-ping`) |
+| `packetcruise-frr:1` | FRRouting router (`zebra` + `ospfd`) |
+| `packetcruise-ovs:3.1.0` | Open vSwitch switch |
+
+OVS uses the host kernel datapath; do not enable live provisioning unless the
+actual rootless runner can create and inspect an OVS bridge. No ports are
+published; containers exit after 30 minutes even if the API is unavailable.
 
 Before enabling it on a server:
 
@@ -115,6 +150,23 @@ Before enabling it on a server:
      /home/packetcruise-lab/bin/docker pull \
      busybox@sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f
    ```
+
+   Build the three fixed images from the reviewed repository Dockerfiles:
+
+   ```sh
+   for image in host router ovs; do
+     DOCKER_HOST=unix:///run/user/1002/docker.sock \
+       /home/packetcruise-lab/bin/docker build \
+       -t "packetcruise-$image:$( [ "$image" = ovs ] && echo 3.1.0 || echo 1 )" \
+       /opt/packetcruise-api/deploy/$image
+   done
+   ```
+
+   Before enabling the API, verify under the rootless daemon that the OVS image
+   can start `ovs-vswitchd`, create a bridge, and add an isolated test port, and
+   that the FRR image answers `vtysh -c 'show version'`. The host kernel must
+   provide the OVS datapath; do not switch to privileged or host-network
+   containers if that check fails.
 
 3. Generate one random runner token of at least 32 bytes. Store the same token
    as `LAB_RUNNER_TOKEN` in `/etc/packetcruise-api.env` and

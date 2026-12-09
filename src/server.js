@@ -4,7 +4,9 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createLabRunnerClient } from "./lab-client.js";
+import { CONSOLE_COMMAND_NAMES, isConsoleCommandFor } from "./console-commands.js";
 import { LabLifecycle } from "./lab-lifecycle.js";
+import { TopologyValidationError, validateLiveTopology } from "./live-topology.js";
 import { InMemoryRateLimiter } from "./rate-limiter.js";
 import {
   QueueFullError,
@@ -19,7 +21,9 @@ import {
 const HEALTH_PATH = "/api/health";
 const QUEUE_PATH = "/api/queue";
 const ALLOWED_METHODS = "GET, POST, DELETE, OPTIONS";
-const MAX_JOIN_BODY_BYTES = 4096;
+const MAX_JOIN_BODY_BYTES = 16_384;
+const MAX_CONSOLE_BODY_BYTES = 1024;
+const CONSOLE_COMMANDS = new Set(CONSOLE_COMMAND_NAMES);
 const DEFAULT_ALLOWED_ORIGINS = [
   "http://localhost:5280",
   "https://packetcruisestudio.pages.dev",
@@ -96,6 +100,10 @@ export function createApiServer({
         sendJson(res, error.status, { error: error.code });
         return;
       }
+      if (error instanceof TopologyValidationError) {
+        sendJson(res, 400, { error: error.code });
+        return;
+      }
       if (error instanceof TurnstileUnavailableError) {
         sendJson(res, 503, { error: "turnstile_unavailable" });
         return;
@@ -158,7 +166,7 @@ async function handleRequest(req, res, {
     return;
   }
 
-  const queueRoute = pathname.match(/^\/api\/queue\/([0-9a-f-]{36})(\/heartbeat)?$/i);
+  const queueRoute = pathname.match(/^\/api\/queue\/([0-9a-f-]{36})(?:\/(heartbeat|console))?$/i);
   if (pathname !== QUEUE_PATH && !queueRoute) {
     if (!["GET", "POST", "DELETE"].includes(req.method)) {
       res.setHeader("allow", ALLOWED_METHODS);
@@ -185,7 +193,7 @@ async function handleRequest(req, res, {
     }
     if (!applyRateLimit(res, joinRateLimiter, clientIp)) return;
 
-    const turnstileToken = await readTurnstileToken(req);
+    const { turnstileToken, topology } = await readJoinRequest(req);
     const verified = await turnstileVerifier({
       token: turnstileToken,
       remoteIp: clientIp,
@@ -194,9 +202,10 @@ async function handleRequest(req, res, {
       sendJson(res, 403, { error: "turnstile_verification_failed" });
       return;
     }
+    if (!labLifecycle) throw new LabUnavailableError(new Error("Live lab runner is disabled"));
 
     try {
-      const ticket = queue.join();
+      const ticket = queue.join({ topology });
       try {
         await reconcileLab(labLifecycle);
       } catch (error) {
@@ -220,13 +229,51 @@ async function handleRequest(req, res, {
   }
 
   if (queueRoute) {
-    const [, ticketId, heartbeatPath] = queueRoute;
+    const [, ticketId, action] = queueRoute;
     const token = getBearerToken(req.headers.authorization);
     if (!token) {
       sendJson(res, 401, { error: "bearer_token_required" });
       return;
     }
 
+    if (action === "console") {
+      if (req.method !== "POST") {
+        res.setHeader("allow", "POST, OPTIONS");
+        sendJson(res, 405, { error: "method_not_allowed" });
+        return;
+      }
+
+      const { deviceId, command } = await readConsoleRequest(req);
+      try {
+        const status = queue.getStatus(ticketId, token);
+        const topology = queue.getTopology(ticketId, token);
+        if (status.state !== "reserved" || queue.activeTicketId !== ticketId) {
+          sendJson(res, 409, { error: "ticket_not_active" });
+          return;
+        }
+        const device = topology?.devices.find((candidate) => candidate.id === deviceId);
+        if (!device || device.type === "host") {
+          sendJson(res, 404, { error: "device_not_found" });
+          return;
+        }
+        if (!isConsoleCommandFor(device.type, command)) {
+          sendJson(res, 400, { error: "invalid_console_request" });
+          return;
+        }
+        if (!labLifecycle) throw new Error("Live lab runner is disabled");
+        const result = await labLifecycle.console(ticketId, deviceId, command);
+        sendJson(res, 200, result);
+      } catch (error) {
+        if (error instanceof QueueTicketNotFoundError) {
+          sendJson(res, 404, { error: "ticket_not_found" });
+          return;
+        }
+        throw new LabUnavailableError(error);
+      }
+      return;
+    }
+
+    const heartbeatPath = action === "heartbeat";
     const permittedMethods = heartbeatPath ? "POST, OPTIONS" : "GET, DELETE, OPTIONS";
     if ((heartbeatPath && req.method !== "POST") ||
         (!heartbeatPath && !["GET", "DELETE"].includes(req.method))) {
@@ -306,7 +353,7 @@ function applyRateLimit(res, limiter, clientIp) {
   return false;
 }
 
-async function readTurnstileToken(req) {
+async function readRequestJson(req, maxBytes, emptyCode) {
   const contentType = req.headers["content-type"]?.split(";")[0].trim().toLowerCase();
   if (contentType !== "application/json") {
     req.resume();
@@ -314,7 +361,7 @@ async function readTurnstileToken(req) {
   }
 
   const contentLength = Number(req.headers["content-length"] || 0);
-  if (contentLength > MAX_JOIN_BODY_BYTES) {
+  if (contentLength > maxBytes) {
     req.resume();
     throw new RequestInputError(413, "request_body_too_large");
   }
@@ -323,31 +370,59 @@ async function readTurnstileToken(req) {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_JOIN_BODY_BYTES) {
+    if (size > maxBytes) {
       req.resume();
       throw new RequestInputError(413, "request_body_too_large");
     }
     chunks.push(chunk);
   }
 
-  if (size === 0) throw new RequestInputError(400, "turnstile_token_required");
+  if (size === 0) throw new RequestInputError(400, emptyCode);
 
-  let body;
   try {
-    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
     throw new RequestInputError(400, "invalid_json");
   }
+}
+
+async function readJoinRequest(req) {
+  const body = await readRequestJson(
+    req,
+    MAX_JOIN_BODY_BYTES,
+    "turnstile_token_required",
+  );
 
   if (!body || typeof body !== "object" || Array.isArray(body) ||
-      Object.keys(body).length !== 1 ||
+      Object.keys(body).length !== 2 ||
+      !Object.hasOwn(body, "turnstileToken") ||
+      !Object.hasOwn(body, "topology") ||
       typeof body.turnstileToken !== "string" ||
       body.turnstileToken.length === 0 ||
-      body.turnstileToken.length > MAX_JOIN_BODY_BYTES) {
+      body.turnstileToken.length > 4096) {
     throw new RequestInputError(400, "invalid_turnstile_token");
   }
 
-  return body.turnstileToken;
+  return {
+    turnstileToken: body.turnstileToken,
+    topology: validateLiveTopology(body.topology),
+  };
+}
+
+async function readConsoleRequest(req) {
+  const body = await readRequestJson(
+    req,
+    MAX_CONSOLE_BODY_BYTES,
+    "console_request_required",
+  );
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+      Object.keys(body).length !== 2 ||
+      !Object.hasOwn(body, "deviceId") || !Object.hasOwn(body, "command") ||
+      typeof body.deviceId !== "string" || !/^d[1-9]\d{0,2}$/.test(body.deviceId) ||
+      typeof body.command !== "string" || !CONSOLE_COMMANDS.has(body.command)) {
+    throw new RequestInputError(400, "invalid_console_request");
+  }
+  return body;
 }
 
 function getBearerToken(header) {

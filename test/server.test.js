@@ -8,13 +8,17 @@ import { InMemoryRateLimiter } from "../src/rate-limiter.js";
 import { LabLifecycle } from "../src/lab-lifecycle.js";
 import { SessionQueue } from "../src/session-queue.js";
 import { createTurnstileVerifier } from "../src/turnstile.js";
+import { hostRouterHostTopology, twoHostSwitchTopology } from "../test-support/fixtures.js";
 
 const PAGE_ORIGIN = "https://packetcruisestudio.pages.dev";
+// d1 (host) -- d3 (switch) -- d2 (router) -- d4 (host)
+const LIVE_TOPOLOGY = hostRouterHostTopology();
 
 async function withServer(run, options = {}) {
   const server = createApiServer({
     allowedOrigins: [PAGE_ORIGIN],
     turnstileVerifier: async () => true,
+    labLifecycle: { async reconcile() {}, async console() { return { output: "ok" }; } },
     ...options,
   });
   server.listen(0, "127.0.0.1");
@@ -53,7 +57,10 @@ function request(url, { method = "GET", headers = {}, body } = {}) {
 function joinRequest(url, options = {}) {
   return request(url, {
     method: "POST",
-    body: { turnstileToken: "test-turnstile-token" },
+    body: {
+      turnstileToken: "test-turnstile-token",
+      topology: LIVE_TOPOLOGY,
+    },
     ...options,
   });
 }
@@ -119,16 +126,19 @@ test("queue tickets use bearer tokens and expose only queue metadata", async () 
     assert.equal(unauthorized.status, 401);
     assert.equal(status.status, 200);
     assert.equal(JSON.parse(status.body).token, undefined);
+    assert.equal(JSON.parse(status.body).topology, undefined);
   });
 });
 
-test("active queue tickets provision and tear down their fixed lab", async () => {
+test("active queue tickets provision and tear down their submitted topology", async () => {
   const queue = new SessionQueue();
   const lifecycleEvents = [];
   const labLifecycle = new LabLifecycle({
     queue,
     provisioner: {
-      async create(ticketId) { lifecycleEvents.push(["create", ticketId]); },
+      async create(ticketId, topology) {
+        lifecycleEvents.push(["create", ticketId, topology]);
+      },
       async destroy(ticketId) { lifecycleEvents.push(["destroy", ticketId]); },
     },
   });
@@ -144,7 +154,7 @@ test("active queue tickets provision and tear down their fixed lab", async () =>
     assert.equal(created.status, 201);
     assert.equal(cancelled.status, 200);
     assert.deepEqual(lifecycleEvents, [
-      ["create", ticket.ticketId],
+      ["create", ticket.ticketId, LIVE_TOPOLOGY],
       ["destroy", ticket.ticketId],
     ]);
   }, { queue, labLifecycle });
@@ -244,11 +254,18 @@ test("queue creation rejects an invalid Turnstile response", async () => {
   }, { turnstileVerifier: async () => false });
 });
 
-test("queue creation requires a bounded JSON Turnstile token", async () => {
+test("queue creation requires a bounded JSON Turnstile token and topology", async () => {
   await withServer(async (baseUrl) => {
     const missing = await request(`${baseUrl}/api/queue`, { method: "POST" });
     const extraFields = await request(`${baseUrl}/api/queue`, {
       method: "POST",
+      body: {
+        turnstileToken: "test",
+        topology: LIVE_TOPOLOGY,
+        extra: "unexpected",
+      },
+    });
+    const invalidTopology = await joinRequest(`${baseUrl}/api/queue`, {
       body: { turnstileToken: "test", topology: {} },
     });
 
@@ -260,7 +277,102 @@ test("queue creation requires a bounded JSON Turnstile token", async () => {
     assert.deepEqual(JSON.parse(extraFields.body), {
       error: "invalid_turnstile_token",
     });
+    assert.equal(invalidTopology.status, 400);
+    assert.deepEqual(JSON.parse(invalidTopology.body), { error: "invalid_topology" });
   });
+});
+
+test("live queue fails closed when the runner is disabled", async () => {
+  const queue = new SessionQueue();
+  await withServer(async (baseUrl) => {
+    const response = await joinRequest(`${baseUrl}/api/queue`);
+
+    assert.equal(response.status, 503);
+    assert.deepEqual(JSON.parse(response.body), { error: "lab_unavailable" });
+    assert.equal(queue.activeTicketId, null);
+  }, { queue, labLifecycle: null });
+});
+
+test("console commands are bearer-protected, type-checked, and active-ticket scoped", async () => {
+  const queue = new SessionQueue();
+  const commands = [];
+  const labLifecycle = new LabLifecycle({
+    queue,
+    provisioner: {
+      async create() {},
+      async destroy() {},
+      async console(ticketId, deviceId, command) {
+        commands.push([ticketId, deviceId, command]);
+        return { output: command };
+      },
+    },
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await joinRequest(`${baseUrl}/api/queue`);
+    const ticket = JSON.parse(created.body);
+    const call = (body, { token = ticket.token } = {}) => request(
+      `${baseUrl}/api/queue/${ticket.ticketId}/console`,
+      {
+        method: "POST",
+        headers: token ? { authorization: `Bearer ${token}` } : {},
+        body,
+      },
+    );
+
+    const unauthenticated = await call({ deviceId: "d2", command: "ip-route" }, { token: null });
+    const hostConsole = await call({ deviceId: "d1", command: "ip-route" });
+    const unknownDevice = await call({ deviceId: "d99", command: "ip-route" });
+    const arbitraryCommand = await call({ deviceId: "d2", command: "id" });
+    const wrongTypeCommand = await call({ deviceId: "d2", command: "mac-table" });
+    const routerCommand = await call({ deviceId: "d2", command: "ip-route" });
+
+    assert.equal(unauthenticated.status, 401);
+    assert.equal(hostConsole.status, 404, "hosts have no console");
+    assert.equal(unknownDevice.status, 404);
+    assert.equal(arbitraryCommand.status, 400);
+    assert.equal(wrongTypeCommand.status, 400, "a switch command cannot target a router");
+    assert.equal(routerCommand.status, 200);
+    assert.deepEqual(JSON.parse(routerCommand.body), { output: "ip-route" });
+    assert.deepEqual(commands, [[ticket.ticketId, "d2", "ip-route"]]);
+  }, { queue, labLifecycle });
+});
+
+test("switch consoles still work in the live topology", async () => {
+  const queue = new SessionQueue();
+  const commands = [];
+  const labLifecycle = new LabLifecycle({
+    queue,
+    provisioner: {
+      async create() {},
+      async destroy() {},
+      async console(ticketId, deviceId, command) {
+        commands.push([deviceId, command]);
+        return { output: "br0" };
+      },
+    },
+  });
+
+  await withServer(async (baseUrl) => {
+    const created = await joinRequest(`${baseUrl}/api/queue`, {
+      body: { turnstileToken: "test-turnstile-token", topology: twoHostSwitchTopology() },
+    });
+    const ticket = JSON.parse(created.body);
+    const ok = await request(`${baseUrl}/api/queue/${ticket.ticketId}/console`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ticket.token}` },
+      body: { deviceId: "d3", command: "mac-table" },
+    });
+    const wrongType = await request(`${baseUrl}/api/queue/${ticket.ticketId}/console`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ticket.token}` },
+      body: { deviceId: "d3", command: "ip-route" },
+    });
+
+    assert.equal(ok.status, 200);
+    assert.equal(wrongType.status, 400);
+    assert.deepEqual(commands, [["d3", "mac-table"]]);
+  }, { queue, labLifecycle });
 });
 
 test("queue joins are rate-limited per client", async () => {

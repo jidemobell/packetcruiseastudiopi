@@ -26,9 +26,23 @@ export class LabLifecycle {
       const nextTicketId = this.queue.activeTicketId;
       if (!nextTicketId) return;
 
-      await this.provisioner.create(nextTicketId);
+      await this.provisioner.create(nextTicketId, this.queue.activeTopology);
       this.#activeTicketId = nextTicketId;
     }
+  }
+
+  console(ticketId, deviceId, command) {
+    const operation = this.#pending.then(async () => {
+      if (this.#activeTicketId !== ticketId || this.queue.activeTicketId !== ticketId) {
+        throw new Error("The lab is not active");
+      }
+      if (typeof this.provisioner.console !== "function") {
+        throw new Error("The lab console is unavailable");
+      }
+      return this.provisioner.console(ticketId, deviceId, command);
+    });
+    this.#pending = operation.catch(() => {});
+    return operation;
   }
 
   shutdown() {
