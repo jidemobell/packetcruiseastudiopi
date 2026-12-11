@@ -169,7 +169,12 @@ export function createLabManager({ docker = createDockerExecutor() } = {}) {
 
   async function configureSwitch(containerName, device, attachedLinks) {
     await waitFor(containerName, ["ovs-vsctl", "--timeout=5", "show"], "Open vSwitch");
-    await docker("exec", containerName, "ovs-vsctl", "--timeout=10", "add-br", "br0");
+    // netdev (userspace) datapath: a rootless container cannot attach the kernel datapath
+    await docker(
+      "exec", containerName,
+      "ovs-vsctl", "--timeout=10", "add-br", "br0",
+      "--", "set", "bridge", "br0", "datapath_type=netdev",
+    );
     for (const link of attachedLinks) {
       await docker("exec", containerName, "ip", "addr", "flush", "dev", link.iface);
       await docker("exec", containerName, "ip", "link", "set", link.iface, "up");
